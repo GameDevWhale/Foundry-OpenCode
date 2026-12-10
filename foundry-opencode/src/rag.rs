@@ -407,7 +407,7 @@ pub fn setup(
     if dry_run {
         return Ok(paths);
     }
-    let mut npm = Command::new("npm");
+    let mut npm = crate::ops::npm_command("npm")?;
     npm.args(["install", "--registry=https://registry.npmjs.org"])
         .current_dir(project.join(".opencode"));
     run("Installing RAG dependencies (npm install)", npm)

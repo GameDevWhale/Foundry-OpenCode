@@ -54,15 +54,26 @@ impl WizardApp {
 
     fn options(&mut self, ui: &mut egui::Ui) {
         ui.heading("Applications");
-        ui.label("OpenCode is required.");
+        ui.label(if cfg!(windows) {
+            "Install OpenCode v2, Git for Windows and Node.js LTS before continuing."
+        } else {
+            "OpenCode is required."
+        });
         ui.checkbox(
             &mut self.state.choices.install_openchamber,
-            "Install OpenChamber (optional)",
+            if cfg!(windows) {
+                "Install OpenChamber Web (optional)"
+            } else {
+                "Install OpenChamber (optional)"
+            },
         );
         ui.checkbox(
             &mut self.state.choices.sync_alias,
             "Install git sync-worktrees alias",
         );
+        if cfg!(windows) && self.state.choices.sync_alias {
+            ui.label("Add this installer folder to your user PATH to use the Git alias.");
+        }
     }
 
     fn stack_fields(ui: &mut egui::Ui, stack: &mut Stack, show_tokens: bool) {
@@ -309,11 +320,12 @@ impl WizardApp {
             }
             _ => {}
         }
-        let global = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join(".config/opencode");
         let mut backups = Vec::new();
-        if global.exists() {
-            backups.push(global);
+        if let Ok(home) = foundry_opencode::ops::user_home() {
+            let global = foundry_opencode::ops::global_config(&home);
+            if global.exists() {
+                backups.push(global);
+            }
         }
         for repo in &self.state.choices.repositories {
             backups.extend(

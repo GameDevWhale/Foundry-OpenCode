@@ -71,6 +71,7 @@ fn command(
                 "Refreshing Homebrew",
                 "Updating opencode",
                 "Updating openchamber",
+                "Installing OpenChamber Web",
             ]
             .contains(&label)
         {
@@ -131,16 +132,44 @@ fn brew(
     )
 }
 
-pub fn preflight(plan: &Plan) -> eyre::Result<()> {
-    eyre::ensure!(cfg!(target_os = "macos"), "Installation requires macOS");
+fn check_windows_dependencies(plan: &Plan) -> eyre::Result<()> {
+    let config = ops::global_config(&plan.home);
     eyre::ensure!(
-        unsafe { libc::geteuid() } != 0,
-        "Do not run Homebrew or the installer as root"
+        config.is_absolute(),
+        "OpenCode config directory must be an absolute path"
     );
-    plan.catalog.validate(&plan.home)?;
-    for project in &plan.catalog.projects {
-        projects::preflight(&project.path)?;
+    eyre::ensure!(
+        std::env::var_os("OPENCODE_CONFIG_DIR")
+            .is_none_or(|path| path.is_empty() || Path::new(&path) == config),
+        "Unset OPENCODE_CONFIG_DIR before running this installer"
+    );
+    if plan.dry_run {
+        return Ok(());
     }
+    eyre::ensure!(
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|result| result.status.success()),
+        "Install Git for Windows and reopen the installer"
+    );
+    let version = Command::new("opencode.exe").arg("--version").output()
+        .wrap_err("Install OpenCode v2 with `winget install --id Anomaly.OpenCode --exact`, then reopen the installer")?;
+    eyre::ensure!(
+        version.status.success()
+            && cleanup::reports_v2(String::from_utf8_lossy(&version.stdout).trim()),
+        "OpenCode on PATH must be v2. Upgrade it with `winget upgrade --id Anomaly.OpenCode --exact`, then reopen the installer"
+    );
+    let npm = ops::npm_command("npm")?.arg("--version").output()?;
+    eyre::ensure!(
+        npm.status.success(),
+        "Install Node.js LTS with npm, then reopen the installer"
+    );
+    ops::npm_command("npx")?;
+    Ok(())
+}
+
+fn check_homebrew_dependencies(plan: &Plan) -> eyre::Result<()> {
     if plan.catalog.projects.iter().any(|project| project.rag) {
         for tool in ["node", "npm"] {
             eyre::ensure!(
@@ -165,6 +194,28 @@ pub fn preflight(plan: &Plan) -> eyre::Result<()> {
     if !plan.homebrew {
         ops::standalone_cli_preflight()?;
     }
+    Ok(())
+}
+
+pub fn preflight(plan: &Plan) -> eyre::Result<()> {
+    eyre::ensure!(
+        cfg!(any(target_os = "macos", windows)),
+        "Installation requires macOS or Windows"
+    );
+    #[cfg(target_os = "macos")]
+    eyre::ensure!(
+        unsafe { libc::geteuid() } != 0,
+        "Do not run Homebrew or the installer as root"
+    );
+    plan.catalog.validate(&plan.home)?;
+    for project in &plan.catalog.projects {
+        projects::preflight(&project.path)?;
+    }
+    if cfg!(windows) {
+        check_windows_dependencies(plan)?;
+    } else {
+        check_homebrew_dependencies(plan)?;
+    }
     eyre::ensure!(
         cleanup::inspect(&plan.home, plan.openchamber)?.within(&plan.reviewed),
         "Installed packages changed since review; review the migration again before retrying"
@@ -172,9 +223,112 @@ pub fn preflight(plan: &Plan) -> eyre::Result<()> {
     worktrees::alias_plan(plan.catalog.sync_alias, None)?;
     let output = Command::new(&plan.cli).arg("capabilities").output()?;
     eyre::ensure!(
-        output.status.success() && output.stdout == b"foundry-opencode-headless-v1\n",
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).trim() == "foundry-opencode-headless-v1",
         "Matching headless CLI payload is required before installation"
     );
+    Ok(())
+}
+
+fn update_dependencies(
+    plan: &Plan,
+    checkpoint: &mut Checkpoint,
+    report: &mut impl FnMut(String),
+    cancelled: &impl Fn() -> bool,
+    results: &mut Vec<String>,
+) -> eyre::Result<()> {
+    if cfg!(windows) {
+        if plan.openchamber && !checkpoint.chamber {
+            let mut npm = ops::npm_command("npm")?;
+            let result = command(
+                npm.args([
+                    "install",
+                    "--global",
+                    "--registry=https://registry.npmjs.org",
+                    "@openchamber/web",
+                ]),
+                "Installing OpenChamber Web",
+                report,
+                cancelled,
+            );
+            match result {
+                Ok(()) => checkpoint.chamber = true,
+                Err(error) => results.push(format!("OpenChamber installation incomplete: {error}")),
+            }
+        }
+        return Ok(());
+    }
+    if !checkpoint.packages || !installed("opencode", false)? {
+        command(
+            Command::new("brew").arg("update"),
+            "Refreshing Homebrew",
+            report,
+            cancelled,
+        )?;
+        cleanup::latest_is_v2()?;
+        let legacy = cleanup::inspect(&plan.home, plan.openchamber)?;
+        eyre::ensure!(
+            legacy.within(&plan.reviewed),
+            "Installed packages changed after Homebrew refresh; review the migration again before removing anything"
+        );
+        for name in legacy
+            .brew_v1
+            .iter()
+            .map(String::as_str)
+            .chain(legacy.brew_v2.then_some("opencode-v2"))
+        {
+            command(
+                Command::new("brew").args(["uninstall", name]),
+                &format!("Uninstalling legacy Homebrew {name}"),
+                report,
+                cancelled,
+            )?;
+        }
+        for name in &legacy.npm_v1 {
+            command(
+                Command::new("npm").args(["uninstall", "-g", name]),
+                &format!("Uninstalling legacy global npm {name}"),
+                report,
+                cancelled,
+            )?;
+        }
+        for path in &legacy.files {
+            eyre::ensure!(
+                fs::symlink_metadata(path)?.is_file()
+                    && !fs::symlink_metadata(path)?.file_type().is_symlink(),
+                "Legacy executable changed since review: {}",
+                path.display()
+            );
+            let moved = cleanup::move_to_trash(path, &plan.home)?;
+            report(format!("Backup: {}", moved.display()));
+            results.push(format!("Moved legacy executable to {}", moved.display()));
+        }
+        if legacy.chamber {
+            let moved =
+                cleanup::move_to_trash(Path::new("/Applications/OpenChamber.app"), &plan.home)?;
+            report(format!("Backup: {}", moved.display()));
+            results.push(format!(
+                "Moved unmanaged OpenChamber to {}",
+                moved.display()
+            ));
+        }
+        brew("opencode", false, report, cancelled)?;
+        checkpoint.packages = true;
+    }
+    if plan.openchamber && !checkpoint.chamber {
+        if Command::new("pgrep")
+            .args(["-x", "OpenChamber"])
+            .output()?
+            .status
+            .success()
+        {
+            results.push("OpenChamber is running; its optional upgrade was skipped".into());
+        } else if let Err(error) = brew("openchamber", true, report, cancelled) {
+            results.push(format!("OpenChamber upgrade incomplete: {error}"));
+        } else {
+            checkpoint.chamber = true;
+        }
+    }
     Ok(())
 }
 
@@ -228,7 +382,12 @@ pub fn apply(
                 project.rag
             ));
         }
-        report(if plan.homebrew {
+        if cfg!(windows) && plan.openchamber {
+            report("Would install OpenChamber Web with npm".into());
+        }
+        report(if cfg!(windows) {
+            "Would use the CLI beside the installer".into()
+        } else if plan.homebrew {
             format!(
                 "Would leave installer binaries unchanged; upgrade with `{}`",
                 ops::BREW_UPGRADE
@@ -239,82 +398,16 @@ pub fn apply(
         return Ok(results);
     }
     eyre::ensure!(!cancelled(), "Installation cancelled before changes began");
-    if !checkpoint.packages || !installed("opencode", false)? {
-        command(
-            Command::new("brew").arg("update"),
-            "Refreshing Homebrew",
-            &mut report,
-            &cancelled,
-        )?;
-        cleanup::latest_is_v2()?;
-        let legacy = cleanup::inspect(&plan.home, plan.openchamber)?;
-        eyre::ensure!(
-            legacy.within(&plan.reviewed),
-            "Installed packages changed after Homebrew refresh; review the migration again before removing anything"
-        );
-        for name in legacy
-            .brew_v1
-            .iter()
-            .map(String::as_str)
-            .chain(legacy.brew_v2.then_some("opencode-v2"))
-        {
-            command(
-                Command::new("brew").args(["uninstall", name]),
-                &format!("Uninstalling legacy Homebrew {name}"),
-                &mut report,
-                &cancelled,
-            )?;
-        }
-        for name in &legacy.npm_v1 {
-            command(
-                Command::new("npm").args(["uninstall", "-g", name]),
-                &format!("Uninstalling legacy global npm {name}"),
-                &mut report,
-                &cancelled,
-            )?;
-        }
-        for path in &legacy.files {
-            eyre::ensure!(
-                fs::symlink_metadata(path)?.is_file()
-                    && !fs::symlink_metadata(path)?.file_type().is_symlink(),
-                "Legacy executable changed since review: {}",
-                path.display()
-            );
-            let moved = cleanup::move_to_trash(path, &plan.home)?;
-            report(format!("Backup: {}", moved.display()));
-            results.push(format!("Moved legacy executable to {}", moved.display()));
-        }
-        if legacy.chamber {
-            let moved =
-                cleanup::move_to_trash(Path::new("/Applications/OpenChamber.app"), &plan.home)?;
-            report(format!("Backup: {}", moved.display()));
-            results.push(format!(
-                "Moved unmanaged OpenChamber to {}",
-                moved.display()
-            ));
-        }
-        brew("opencode", false, &mut report, &cancelled)?;
-        checkpoint.packages = true;
-    }
-    if plan.openchamber && !checkpoint.chamber {
-        if Command::new("pgrep")
-            .args(["-x", "OpenChamber"])
-            .output()?
-            .status
-            .success()
-        {
-            results.push("OpenChamber is running; its optional upgrade was skipped".into());
-        } else if let Err(error) = brew("openchamber", true, &mut report, &cancelled) {
-            results.push(format!("OpenChamber upgrade incomplete: {error}"));
-        } else {
-            checkpoint.chamber = true;
-        }
-    }
+    update_dependencies(plan, checkpoint, &mut report, &cancelled, &mut results)?;
     eyre::ensure!(
         !cancelled(),
         "Installation cancelled before config replacement"
     );
-    let config = plan.home.join(".config/opencode");
+    let config = ops::global_config(&plan.home);
+    eyre::ensure!(
+        config.is_absolute(),
+        "OpenCode config directory must be an absolute path"
+    );
     fs::create_dir_all(config.parent().unwrap())?;
     if !checkpoint.global || !config.is_dir() {
         let staged = ops::backup_path(&config);
@@ -331,13 +424,19 @@ pub fn apply(
             }
             return Err(error);
         }
-        if let Some(global) = &plan.catalog.default {
-            ops::prepare_global(&staged, &global.url, &plan.catalog.tokens[&global.id])?;
-        }
         let backup = fs::symlink_metadata(&config)
             .is_ok()
             .then(|| ops::backup_path(&config));
-        ops::replace_config(&config, &staged, backup.as_deref())?;
+        let result = (|| -> eyre::Result<()> {
+            if let Some(global) = &plan.catalog.default {
+                ops::prepare_global(&staged, &global.url, &plan.catalog.tokens[&global.id])?;
+            }
+            ops::replace_config(&config, &staged, backup.as_deref())
+        })();
+        if result.is_err() && cfg!(windows) && staged.is_dir() {
+            fs::remove_dir_all(&staged)?;
+        }
+        result?;
         if let Some(path) = backup {
             results.push(format!("Global config backup: {}", path.display()));
             report(format!("Backup: {}", path.display()));
@@ -402,7 +501,9 @@ pub fn apply(
         results.push(alias);
     }
     eyre::ensure!(!cancelled(), "Installation cancelled before completion");
-    if plan.homebrew {
+    if cfg!(windows) {
+        results.push("Run foundry-opencode.exe from the extracted installer folder.".into());
+    } else if plan.homebrew {
         results.push(format!(
             "Installer binaries managed by Homebrew; upgrade with `{}`",
             ops::BREW_UPGRADE

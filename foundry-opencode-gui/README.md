@@ -3,6 +3,16 @@
 Run `foundry-opencode-gui` from Terminal after [installing with Homebrew](../README.md#homebrew-macos).
 For local development, use `cargo run --manifest-path foundry-opencode-gui/Cargo.toml`.
 
+On Windows, follow the [WinGet setup instructions](../README.md#windows-x64). To build locally with the Rust MSVC toolchain, run these commands from the repository root:
+
+```powershell
+cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path foundry-opencode/Cargo.toml
+cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path foundry-opencode-gui/Cargo.toml
+.\packaging\windows\package.ps1 -Target x86_64-pc-windows-msvc -Version 0.1.0
+```
+
+Extract the resulting ZIP and run `foundry-opencode-gui.exe`. The Windows wizard uses the matching CLI next to the GUI and runs under your Windows account.
+
 The wizard has Welcome, Applications, Foundry stacks, Repositories,
 Assignments and RAG, Review, Progress, and Result screens. It remembers edits
 when going back, uses the native folder picker, masks entered tokens, and never

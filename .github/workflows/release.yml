@@ -2,15 +2,19 @@ name: Installer CI and release
 
 on:
   pull_request:
+  workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, develop, windows-support]
 
 permissions:
   contents: read
 
 jobs:
   test:
-    runs-on: macos-15
+    strategy:
+      matrix:
+        runner: [macos-15, windows-2025]
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         working-directory: foundry-opencode
@@ -29,12 +33,28 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo test --locked --test installer --test cli_dry_run
+        if: runner.os == 'macOS'
         env:
           FOUNDRY_OPENCODE_HOMEBREW: '1'
       - run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: foundry-opencode-gui
       - run: cargo test --locked
         working-directory: foundry-opencode-gui
+      - name: Build a Windows test package
+        if: runner.os == 'Windows' && (github.event_name != 'push' || github.ref != 'refs/heads/main')
+        working-directory: ${{ github.workspace }}
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path foundry-opencode/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path foundry-opencode-gui/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./packaging/windows/package.ps1 -Target x86_64-pc-windows-msvc -Version 0.1.0
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows' && (github.event_name != 'push' || github.ref != 'refs/heads/main')
+        with:
+          name: foundry-opencode-windows-x64
+          path: foundry-opencode-gui-x86_64-pc-windows-msvc.zip
+          if-no-files-found: error
 
   homebrew:
     strategy:
@@ -49,7 +69,7 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: '1'
 
   version:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [test, homebrew]
     runs-on: ubuntu-latest
     outputs:
@@ -67,13 +87,15 @@ jobs:
           echo "number=0.1.$((patch + commits))" >> "$GITHUB_OUTPUT"
 
   build:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: version
     strategy:
       matrix:
         include:
           - runner: macos-15
             target: aarch64-apple-darwin
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -91,14 +113,17 @@ jobs:
         env:
           FOUNDRY_OPENCODE_VERSION: ${{ needs.version.outputs.number }}
       - name: Package binary
+        if: runner.os == 'macOS'
         run: |
           test "$(target/${{ matrix.target }}/release/foundry-opencode version)" = "${{ needs.version.outputs.number }}"
           tar -czf foundry-opencode-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release foundry-opencode
       - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
         with:
           name: foundry-opencode-${{ matrix.target }}
           path: foundry-opencode/foundry-opencode-${{ matrix.target }}.tar.gz
       - name: Package GUI app with matching CLI
+        if: runner.os == 'macOS'
         run: |
           mkdir -p FoundryOpenCode.app/Contents/MacOS FoundryOpenCode.app/Contents/Resources
           cp foundry-opencode-gui/target/${{ matrix.target }}/release/foundry-opencode-gui FoundryOpenCode.app/Contents/MacOS/foundry-opencode-gui
@@ -120,12 +145,25 @@ jobs:
           tar -czf foundry-opencode-gui-${{ matrix.target }}.tar.gz FoundryOpenCode.app
         working-directory: ${{ github.workspace }}
       - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
         with:
           name: foundry-opencode-gui-${{ matrix.target }}
           path: foundry-opencode-gui-${{ matrix.target }}.tar.gz
+      - name: Package Windows GUI and matching CLI
+        if: runner.os == 'Windows'
+        working-directory: ${{ github.workspace }}
+        env:
+          PACKAGE_VERSION: ${{ needs.version.outputs.number }}
+        run: ./packaging/windows/package.ps1 -Target ${{ matrix.target }} -Version $env:PACKAGE_VERSION
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: foundry-opencode-gui-${{ matrix.target }}
+          path: foundry-opencode-gui-${{ matrix.target }}.zip
+          if-no-files-found: error
 
   release:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [build, version]
     runs-on: ubuntu-latest
     permissions:
@@ -135,20 +173,22 @@ jobs:
         with:
           pattern: foundry-opencode-*
           merge-multiple: true
-      - name: Publish macOS GUI installer and CLI
+      - name: Publish installers and checksums
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: v${{ needs.version.outputs.number }}
         run: |
-          shasum -a 256 foundry-opencode-*.tar.gz > SHA256SUMS
+          assets=(foundry-opencode-*.tar.gz foundry-opencode-*.zip)
+          sha256sum "${assets[@]}" > SHA256SUMS
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" foundry-opencode-*.tar.gz SHA256SUMS --clobber
+            gh release upload "$TAG" "${assets[@]}" SHA256SUMS --clobber
           else
-            gh release create "$TAG" foundry-opencode-*.tar.gz SHA256SUMS --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+            gh release create "$TAG" "${assets[@]}" SHA256SUMS --target "$GITHUB_SHA" --title "$TAG" --generate-notes
           fi
 
   update-tap:
+    if: github.repository == 'DemiLovato69/Foundry-OpenCode'
     needs: [release, version]
     runs-on: ubuntu-latest
     concurrency: foundry-opencode-homebrew-tap

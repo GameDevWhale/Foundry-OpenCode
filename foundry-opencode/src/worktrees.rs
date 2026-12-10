@@ -254,6 +254,34 @@ fn ours(link: &Path, source: &Path) -> bool {
             && target.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new(".opencode"))
 }
 
+fn remove_link(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if fs::symlink_metadata(path)?.file_type().is_symlink_dir() {
+            return fs::remove_dir(path);
+        }
+    }
+    fs::remove_file(path)
+}
+
+fn create_link(from: &Path, to: &Path) -> eyre::Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(from, to)
+        .wrap_err_with(|| format!("Could not link {}", to.display()))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let link = if fs::metadata(from)?.is_dir() {
+            symlink_dir
+        } else {
+            symlink_file
+        };
+        link(from, to).wrap_err_with(|| format!("Could not link {}. Enable Developer Mode to create Windows worktree links as a regular user", to.display()))?;
+    }
+    Ok(())
+}
+
 /// Whether `link` may create links in this worktree: its `.opencode` is missing or a real folder.
 fn linkable(worktree: &Path) -> bool {
     fs::symlink_metadata(worktree.join(".opencode"))
@@ -306,11 +334,11 @@ pub fn link(main: &Path, worktree: &Path) -> eyre::Result<usize> {
         if per_worktree(&name.to_string_lossy()) || local {
             // Earlier releases linked shared folders too; each worktree uses its own copy.
             if SHARED.contains(&&*name.to_string_lossy()) && ours(&path, &source) {
-                fs::remove_file(&path)?;
+                remove_link(&path)?;
             }
             if local {
                 if ours(&path, &source) {
-                    fs::remove_file(&path)?;
+                    remove_link(&path)?;
                 }
                 let from = source.join(&name);
                 let meta = fs::symlink_metadata(&from)?;
@@ -319,9 +347,6 @@ pub fn link(main: &Path, worktree: &Path) -> eyre::Result<usize> {
                     "Unsafe worktree source {}",
                     from.display()
                 );
-                if name == "token" {
-                    crate::projects::private_token(&from)?;
-                }
                 let existing = match fs::symlink_metadata(&path) {
                     Ok(meta) => {
                         eyre::ensure!(
@@ -334,17 +359,18 @@ pub fn link(main: &Path, worktree: &Path) -> eyre::Result<usize> {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                     Err(error) => return Err(error.into()),
                 };
-                if existing && fs::read(&path)? == fs::read(&from)? {
-                    continue;
-                }
                 let staged = crate::ops::backup_path(&path);
-                fs::copy(&from, &staged)?;
                 if name == "token" {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        fs::set_permissions(&staged, fs::Permissions::from_mode(0o600))?;
+                    let token = crate::projects::private_token(&from)?;
+                    if existing && crate::projects::private_token(&path)? == token {
+                        continue;
                     }
+                    crate::ops::write_private_token(&staged, &token)?;
+                } else {
+                    if existing && fs::read(&path)? == fs::read(&from)? {
+                        continue;
+                    }
+                    fs::copy(&from, &staged)?;
                 }
                 if existing {
                     let backup = crate::ops::backup_path(&path);
@@ -372,13 +398,12 @@ pub fn link(main: &Path, worktree: &Path) -> eyre::Result<usize> {
             continue;
         }
         match fs::symlink_metadata(&path) {
-            Ok(_) if ours(&path, &source) && !path.exists() => fs::remove_file(&path)?,
+            Ok(_) if ours(&path, &source) && !path.exists() => remove_link(&path)?,
             Ok(_) => continue,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        std::os::unix::fs::symlink(source.join(&name), &path)
-            .wrap_err_with(|| format!("Could not link {}", path.display()))?;
+        create_link(&source.join(&name), &path)?;
         linked += 1;
     }
     if mark && read_plain(&target.join(".foundry-managed-worktree"))?.is_empty() {
@@ -430,7 +455,7 @@ pub fn unlink(main: &Path, worktree: &Path) -> eyre::Result<()> {
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
             if ours(&path, &source) {
-                fs::remove_file(&path)?;
+                remove_link(&path)?;
             }
         } else if generated(&path.file_name().unwrap().to_string_lossy()) {
             if meta.is_dir() {
@@ -783,7 +808,8 @@ fn index(main: &Path, path: &Path, dry_run: bool) -> bool {
         );
         return true;
     }
-    let seedable = path != main
+    let seedable = !cfg!(windows)
+        && path != main
         && !path.join(".opencode/rag_db").exists()
         && main.join(".opencode/rag_db").is_dir();
     if dry_run {
@@ -1104,7 +1130,7 @@ pub fn set_alias(install: bool, file: Option<&Path>) -> eyre::Result<Option<Stri
     Ok(plan)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

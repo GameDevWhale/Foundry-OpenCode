@@ -29,20 +29,16 @@ pub struct Backend {
 
 impl Backend {
     pub fn load() -> (Self, Option<Choices>, Option<String>) {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        let (catalog, error) = if home.as_os_str().is_empty() {
-            (
-                None,
-                Some("HOME is not set; installation is unavailable".into()),
-            )
-        } else {
-            match projects::Catalog::load(&home) {
+        let home = ops::user_home();
+        let (catalog, error) = match &home {
+            Err(error) => (None, Some(error.to_string())),
+            Ok(home) => match projects::Catalog::load(home) {
                 Ok(catalog) => (Some(catalog), None),
                 Err(error) => (
                     None,
                     Some(format!("Could not load saved settings: {error}")),
                 ),
-            }
+            },
         };
         let mut ids = BTreeMap::new();
         let saved = catalog
@@ -95,7 +91,7 @@ impl Backend {
             });
         (
             Self {
-                home,
+                home: home.unwrap_or_default(),
                 saved: catalog,
                 ids,
                 receiver: None,
@@ -175,10 +171,14 @@ impl Backend {
     }
 
     fn standalone_cli(current: &Path) -> Result<PathBuf, String> {
-        let bundle = current
-            .parent()
-            .and_then(|parent| parent.parent())
-            .map(|parent| parent.join("Resources/foundry-opencode"));
+        let bundle = if cfg!(windows) {
+            Some(current.with_file_name("foundry-opencode.exe"))
+        } else {
+            current
+                .parent()
+                .and_then(|parent| parent.parent())
+                .map(|parent| parent.join("Resources/foundry-opencode"))
+        };
         if let Some(bundle) = bundle
             && bundle.is_file()
         {
@@ -187,7 +187,8 @@ impl Backend {
         #[cfg(debug_assertions)]
         {
             let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../foundry-opencode/target/debug/foundry-opencode");
+                .join("../foundry-opencode/target/debug")
+                .join(format!("foundry-opencode{}", std::env::consts::EXE_SUFFIX));
             if dev.is_file() {
                 return Ok(dev);
             }
@@ -238,7 +239,7 @@ impl Backend {
 
     pub fn ready(&self) -> Result<PathBuf, String> {
         if self.home.as_os_str().is_empty() {
-            return Err("HOME is not set; installation is unavailable".into());
+            return Err("The user home directory is unavailable".into());
         }
         let current = std::env::current_exe().map_err(|error| error.to_string())?;
         let cli = if ops::HOMEBREW {
@@ -259,7 +260,8 @@ impl Backend {
     fn matching_cli(cli: &Path, version: &str) -> bool {
         let run = |arg| std::process::Command::new(cli).arg(arg).output();
         run("capabilities").is_ok_and(|output| {
-            output.status.success() && output.stdout == b"foundry-opencode-headless-v1\n"
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).trim() == "foundry-opencode-headless-v1"
         }) && run("version").is_ok_and(|output| {
             output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == version
         })
@@ -275,11 +277,22 @@ impl Backend {
                     );
                     return;
                 }
-                if let Err(error) = std::process::Command::new("open")
-                    .arg(format!("{host}/workspace/settings/tokens"))
-                    .status()
-                {
-                    state.error = Some(format!("Could not open token page: {error}"));
+                let url = format!("{host}/workspace/settings/tokens");
+                let status = if cfg!(windows) {
+                    std::process::Command::new("powershell.exe")
+                        .args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            "Start-Process -ErrorAction Stop $env:FOUNDRY_OPENCODE_TOKEN_URL",
+                        ])
+                        .env("FOUNDRY_OPENCODE_TOKEN_URL", url)
+                        .status()
+                } else {
+                    std::process::Command::new("open").arg(url).status()
+                };
+                if !status.is_ok_and(|status| status.success()) {
+                    state.error = Some("Could not open the token page in your browser".into());
                 }
             }
             Request::Retry => self.start(state.choices.clone(), state, true),
@@ -341,7 +354,7 @@ impl Backend {
             state.backup_preview.clear();
         }
         state.apply_status(Status::Running {
-            label: if ops::HOMEBREW {
+            label: if ops::HOMEBREW || cfg!(windows) {
                 "Checking configuration".into()
             } else {
                 "Checking administrator authorization".into()
@@ -362,7 +375,7 @@ impl Backend {
                     dry_run: false,
                     reviewed,
                 };
-                let auth = if plan.homebrew {
+                let auth = if plan.homebrew || cfg!(windows) {
                     None
                 } else {
                     installer::preflight(&plan).map_err(|error| error.to_string())?;

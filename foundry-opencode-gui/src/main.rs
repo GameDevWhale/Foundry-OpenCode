@@ -5,17 +5,8 @@ pub mod state;
 
 use eframe::egui;
 
-fn main() -> eframe::Result {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--version")
-    {
-        println!(
-            "{}",
-            option_env!("FOUNDRY_OPENCODE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
-        );
-        return Ok(());
-    }
+#[cfg(target_os = "macos")]
+fn configure_path() {
     // Finder does not inherit the user's shell PATH; keep the terminal's selection for Brew installs.
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut paths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
@@ -33,6 +24,21 @@ fn main() -> eframe::Result {
         // Called before eframe starts worker threads.
         unsafe { std::env::set_var("PATH", path) };
     }
+}
+
+fn main() -> eframe::Result {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version")
+    {
+        println!(
+            "{}",
+            option_env!("FOUNDRY_OPENCODE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+        );
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    configure_path();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 700.0])

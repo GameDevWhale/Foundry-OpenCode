@@ -10,6 +10,7 @@ fn reset_and_uninstall_preview_without_removing_user_data() {
     for action in ["reset", "uninstall"] {
         let output = Command::new(env!("CARGO_BIN_EXE_foundry-opencode"))
             .env("HOME", &home)
+            .env("USERPROFILE", &home)
             .args([action, "--dry-run"])
             .output()
             .unwrap();

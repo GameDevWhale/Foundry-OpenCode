@@ -10,11 +10,83 @@ use color_eyre::eyre::{self, Context};
 pub const REMOTE: &str = "https://github.com/DemiLovato69/Foundry-OpenCode.git";
 static NEXT_PATH: AtomicU64 = AtomicU64::new(0);
 pub const BIN_PATH: &str = "/usr/local/bin/foundry-opencode";
-pub const HOMEBREW: bool = option_env!("FOUNDRY_OPENCODE_HOMEBREW").is_some();
+pub const HOMEBREW: bool =
+    cfg!(target_os = "macos") && option_env!("FOUNDRY_OPENCODE_HOMEBREW").is_some();
 pub const BREW_UPGRADE: &str = "brew upgrade DemiLovato69/tap/foundry-opencode";
 pub const BREW_UNINSTALL: &str =
     "HOMEBREW_NO_AUTOREMOVE=1 brew uninstall DemiLovato69/tap/foundry-opencode";
 const RELEASES: &str = "https://api.github.com/repos/DemiLovato69/Foundry-OpenCode/releases/latest";
+
+pub fn user_home() -> eyre::Result<PathBuf> {
+    let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(variable)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| eyre::eyre!("{variable} is not set"))
+}
+
+pub fn global_config(home: &Path) -> PathBuf {
+    opencode_directory(home, "XDG_CONFIG_HOME", ".config")
+}
+
+pub fn opencode_directory(home: &Path, xdg: &str, default: &str) -> PathBuf {
+    let root = if cfg!(windows) {
+        std::env::var_os(xdg)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    } else {
+        None
+    };
+    root.unwrap_or_else(|| home.join(default)).join("opencode")
+}
+
+#[cfg(windows)]
+pub fn npm_script(tool: &str) -> eyre::Result<(PathBuf, PathBuf)> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let node_dir = std::env::split_paths(&path)
+        .find(|dir| dir.is_absolute() && dir.join("node.exe").is_file())
+        .ok_or_else(|| eyre::eyre!("Install Node.js LTS and reopen your terminal"))?;
+    let script = node_dir.join(format!("node_modules/npm/bin/{tool}-cli.js"));
+    eyre::ensure!(script.is_file(), "Install Node.js LTS with its bundled npm");
+    Ok((node_dir.join("node.exe"), script))
+}
+
+pub fn npm_command(tool: &str) -> eyre::Result<Command> {
+    #[cfg(windows)]
+    {
+        let (node, script) = npm_script(tool)?;
+        let mut command = Command::new(node);
+        command.arg(script);
+        Ok(command)
+    }
+    #[cfg(not(windows))]
+    Ok(Command::new(tool))
+}
+
+pub fn write_private_token(path: &Path, token: &str) -> eyre::Result<()> {
+    use std::io::Write;
+    #[cfg(windows)]
+    let file = crate::windows_token::create(path)?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?
+    };
+    let mut file = file;
+    if let Err(error) = file
+        .write_all(token.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error.into());
+    }
+    Ok(())
+}
 
 pub struct StagedBinary(PathBuf);
 
@@ -371,27 +443,13 @@ pub fn global_credentials(config: &Path) -> eyre::Result<Option<(String, String)
     if !token.exists() {
         return Ok(None);
     }
-    let meta = fs::symlink_metadata(&token)?;
-    eyre::ensure!(
-        meta.is_file() && !meta.file_type().is_symlink(),
-        "Unsafe global token file"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        eyre::ensure!(
-            meta.permissions().mode() & 0o077 == 0,
-            "Global token is not private"
-        );
-    }
+    let key = crate::projects::private_token(&token)?;
     let doc = crate::stack::read_config(&config.join("opencode.jsonc"))?;
     let url = doc["providers"]["palantir-openai"]["settings"]["baseURL"]
         .as_str()
         .and_then(|value| value.strip_suffix("/language-model-service/api/proxy/openai/v1"))
         .ok_or_else(|| eyre::eyre!("Cannot recover global Foundry host"))?;
     eyre::ensure!(valid_url(url), "Invalid global Foundry host");
-    let key = fs::read_to_string(token)?;
-    eyre::ensure!(!key.is_empty(), "Empty global Foundry token");
     Ok(Some((url.to_owned(), key)))
 }
 
@@ -423,25 +481,14 @@ pub fn prepare_global(config: &Path, url: &str, key: &str) -> eyre::Result<()> {
         );
     }
     doc["mcp"]["servers"]["palantir"] = overrides["mcp"]["servers"]["palantir"].take();
-    let token = config.join("token");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&token)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&token, fs::Permissions::from_mode(0o600))?;
-    }
     use std::io::Write;
-    file.write_all(key.as_bytes())?;
-    file.sync_all()?;
     writeln!(
         OpenOptions::new()
             .append(true)
             .open(config.join(".git/info/exclude"))?,
         "token"
     )?;
+    write_private_token(&config.join("token"), key)?;
     fs::write(path, serde_json::to_string_pretty(&doc)?)?;
     Ok(())
 }
@@ -545,14 +592,7 @@ mod tests {
         let global = crate::stack::read_config(&config.join("opencode.jsonc")).unwrap();
         assert_eq!(
             global["mcp"]["servers"]["palantir"]["command"],
-            serde_json::json!([
-                "npx",
-                "-y",
-                "--registry=https://registry.npmjs.org",
-                "palantir-mcp",
-                "--foundry-api-url",
-                "https://example.com"
-            ])
+            crate::stack::config("https://example.com")["mcp"]["servers"]["palantir"]["command"]
         );
         assert_eq!(
             global["mcp"]["servers"]["palantir"]["environment"]["FOUNDRY_TOKEN"],

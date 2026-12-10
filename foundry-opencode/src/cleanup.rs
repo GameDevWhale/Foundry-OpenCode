@@ -179,6 +179,9 @@ fn npm_names(doc: &serde_json::Value) -> Vec<String> {
 }
 
 pub fn inspect(home: &Path, with_chamber: bool) -> eyre::Result<Inventory> {
+    if cfg!(windows) {
+        return Ok(Inventory::default());
+    }
     let mut inventory = Inventory::default();
     for name in ["opencode-v1", "opencode-v2"] {
         if let Some(version) = brew_version(name)? {

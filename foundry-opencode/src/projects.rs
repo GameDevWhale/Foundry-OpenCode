@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -70,6 +69,14 @@ pub fn private_token(path: &Path) -> eyre::Result<String> {
             path.display()
         );
     }
+    #[cfg(windows)]
+    let token = {
+        use std::io::Read;
+        let mut token = String::new();
+        crate::windows_token::open(path)?.read_to_string(&mut token)?;
+        token
+    };
+    #[cfg(not(windows))]
     let token = fs::read_to_string(path)?;
     eyre::ensure!(
         !token.is_empty() && !token.chars().any(char::is_control),
@@ -191,7 +198,7 @@ impl Catalog {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut catalog = Self::default();
-                if let Some((url, token)) = ops::global_credentials(&home.join(".config/opencode"))
+                if let Some((url, token)) = ops::global_credentials(&ops::global_config(home))
                     .ok()
                     .flatten()
                 {
@@ -331,16 +338,7 @@ impl Catalog {
                 continue;
             }
             let staged = ops::backup_path(&target);
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&staged)?;
-            file.write_all(token.as_bytes())?;
-            file.sync_all()?;
+            ops::write_private_token(&staged, token)?;
             let backup = if fs::symlink_metadata(&target).is_ok() {
                 eyre::ensure!(
                     fs::symlink_metadata(&target)?.is_file()
@@ -475,6 +473,8 @@ pub fn write_project(
     secret: &str,
 ) -> eyre::Result<Vec<PathBuf>> {
     preflight(&project.path)?;
+    #[cfg(windows)]
+    ops::npm_script("npx")?;
     eyre::ensure!(
         !secret.is_empty() && !secret.chars().any(char::is_control),
         "Invalid Foundry token"
@@ -547,16 +547,7 @@ pub fn write_project(
             .unwrap_or(Ok(false))?;
         if !token_matches {
             let staged_token = ops::backup_path(&local_token);
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&staged_token)?;
-            file.write_all(secret.as_bytes())?;
-            file.sync_all()?;
+            ops::write_private_token(&staged_token, secret)?;
             if local_token.exists() {
                 let backup = ops::backup_path(&local_token);
                 fs::hard_link(&local_token, &backup)?;
@@ -614,9 +605,11 @@ mod tests {
             doc["providers"]["palantir-openai"]["settings"]["apiKey"],
             "{file:./token}"
         );
-        assert_eq!(
-            doc["mcp"]["servers"]["palantir"]["command"][2],
-            "--registry=https://registry.npmjs.org"
+        assert!(
+            doc["mcp"]["servers"]["palantir"]["command"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("--registry=https://registry.npmjs.org"))
         );
         assert_eq!(
             doc["mcp"]["servers"]["palantir"]["environment"]["FOUNDRY_TOKEN"],

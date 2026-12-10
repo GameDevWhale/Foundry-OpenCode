@@ -71,13 +71,17 @@ enum Mode {
 }
 
 fn home() -> eyre::Result<PathBuf> {
-    Ok(PathBuf::from(
-        std::env::var_os("HOME").ok_or_else(|| eyre::eyre!("HOME is not set"))?,
-    ))
+    ops::user_home()
 }
 
 fn exec(foundry_token: bool, command: &[std::ffi::OsString]) -> eyre::Result<()> {
-    let mut child = Command::new(&command[0]);
+    let mut child = if cfg!(windows) && command[0].eq_ignore_ascii_case("npm") {
+        ops::npm_command("npm")?
+    } else if cfg!(windows) && command[0].eq_ignore_ascii_case("npx") {
+        ops::npm_command("npx")?
+    } else {
+        Command::new(&command[0])
+    };
     child.args(&command[1..]);
     if foundry_token {
         let cwd = std::env::current_dir()?;
@@ -195,6 +199,7 @@ fn remove_safe(path: &Path) -> eyre::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn quiet_opencode() -> eyre::Result<()> {
     let uid = unsafe { libc::geteuid() }.to_string();
     for name in ["opencode", "OpenChamber"] {
@@ -209,7 +214,9 @@ fn quiet_opencode() -> eyre::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn stop_processes() -> eyre::Result<()> {
+    let _ = Command::new("opencode").args(["service", "stop"]).status();
     let uid = unsafe { libc::geteuid() }.to_string();
     for signal in ["-TERM", "-KILL"] {
         for name in ["opencode", "OpenChamber"] {
@@ -228,8 +235,23 @@ fn stop_processes() -> eyre::Result<()> {
     quiet_opencode()
 }
 
+#[cfg(windows)]
+fn stop_processes() -> eyre::Result<()> {
+    let _ = Command::new("opencode.exe")
+        .args(["service", "stop"])
+        .status();
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "if (Get-Process -Name opencode,OpenChamber -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }"])
+        .status()?;
+    eyre::ensure!(
+        status.success(),
+        "Close OpenCode and OpenChamber before removing user data"
+    );
+    Ok(())
+}
+
 fn reset(dry_run: bool, yes: bool) -> eyre::Result<()> {
-    let cache = home()?.join(".cache/opencode");
+    let cache = ops::opencode_directory(&home()?, "XDG_CACHE_HOME", ".cache");
     println!(
         "{} OpenCode and OpenChamber processes",
         if dry_run { "Would stop" } else { "Stop" }
@@ -243,7 +265,6 @@ fn reset(dry_run: bool, yes: bool) -> eyre::Result<()> {
         return Ok(());
     }
     eyre::ensure!(yes, "Pass --yes to confirm cache removal");
-    let _ = Command::new("opencode").args(["service", "stop"]).status();
     stop_processes()?;
     remove_safe(&cache)
 }
@@ -269,13 +290,17 @@ fn warn_token_backups(dir: &Path) -> eyre::Result<()> {
 fn uninstall(dry_run: bool, yes: bool) -> eyre::Result<()> {
     let home = home()?;
     let catalog = projects::Catalog::inventory(&home)?;
-    let npm_packages = foundry_opencode::cleanup::npm_opencode()?;
+    let npm_packages = if cfg!(windows) {
+        Vec::new()
+    } else {
+        foundry_opencode::cleanup::npm_opencode()?
+    };
     let targets = [
-        home.join(".config/opencode"),
+        ops::global_config(&home),
         home.join(".config/foundry-opencode"),
-        home.join(".cache/opencode"),
-        home.join(".local/share/opencode"),
-        home.join(".local/state/opencode"),
+        ops::opencode_directory(&home, "XDG_CACHE_HOME", ".cache"),
+        ops::opencode_directory(&home, "XDG_DATA_HOME", ".local/share"),
+        ops::opencode_directory(&home, "XDG_STATE_HOME", ".local/state"),
     ];
     for project in &catalog.projects {
         println!(
@@ -291,22 +316,26 @@ fn uninstall(dry_run: bool, yes: bool) -> eyre::Result<()> {
             path.display()
         );
     }
-    println!(
-        "{} Homebrew opencode/opencode-v1/opencode-v2/OpenChamber and global npm {:?}",
-        if dry_run { "Would remove" } else { "Remove" },
-        npm_packages
-    );
-    if ops::HOMEBREW {
-        println!(
-            "Installer binaries are kept; remove them separately with `{}`",
-            ops::BREW_UNINSTALL
-        );
+    if cfg!(windows) {
+        println!("Remove OpenCode, OpenChamber and the portable installer binaries separately.");
     } else {
         println!(
-            "{} {}",
+            "{} Homebrew opencode/opencode-v1/opencode-v2/OpenChamber and global npm {:?}",
             if dry_run { "Would remove" } else { "Remove" },
-            ops::BIN_PATH
+            npm_packages
         );
+        if ops::HOMEBREW {
+            println!(
+                "Installer binaries are kept; remove them separately with `{}`",
+                ops::BREW_UNINSTALL
+            );
+        } else {
+            println!(
+                "{} {}",
+                if dry_run { "Would remove" } else { "Remove" },
+                ops::BIN_PATH
+            );
+        }
     }
     if dry_run {
         return Ok(());
@@ -316,6 +345,11 @@ fn uninstall(dry_run: bool, yes: bool) -> eyre::Result<()> {
         projects::preflight(&project.path)?;
     }
     for path in &targets {
+        eyre::ensure!(
+            path.is_absolute(),
+            "Unsafe uninstall path {}",
+            path.display()
+        );
         match std::fs::symlink_metadata(path) {
             Ok(meta) => eyre::ensure!(
                 !meta.file_type().is_symlink(),
@@ -326,7 +360,7 @@ fn uninstall(dry_run: bool, yes: bool) -> eyre::Result<()> {
             Err(error) => return Err(error.into()),
         }
     }
-    if !ops::HOMEBREW {
+    if !cfg!(windows) && !ops::HOMEBREW {
         match std::fs::symlink_metadata(ops::BIN_PATH) {
             Ok(meta) => eyre::ensure!(
                 meta.is_file() && !meta.file_type().is_symlink(),
@@ -336,39 +370,40 @@ fn uninstall(dry_run: bool, yes: bool) -> eyre::Result<()> {
             Err(error) => return Err(error.into()),
         }
     }
-    let _ = Command::new("opencode").args(["service", "stop"]).status();
     stop_processes()?;
-    for (name, cask) in [
-        ("opencode", false),
-        ("opencode-v1", false),
-        ("opencode-v2", false),
-        ("openchamber", true),
-    ] {
-        let mut list = Command::new("brew");
-        list.arg("list");
-        if cask {
-            list.arg("--cask");
-        }
-        if list.args(["--versions", name]).status()?.success() {
-            let mut command = Command::new("brew");
-            command.arg("uninstall");
+    if !cfg!(windows) {
+        for (name, cask) in [
+            ("opencode", false),
+            ("opencode-v1", false),
+            ("opencode-v2", false),
+            ("openchamber", true),
+        ] {
+            let mut list = Command::new("brew");
+            list.arg("list");
             if cask {
-                command.arg("--cask");
+                list.arg("--cask");
             }
+            if list.args(["--versions", name]).status()?.success() {
+                let mut command = Command::new("brew");
+                command.arg("uninstall");
+                if cask {
+                    command.arg("--cask");
+                }
+                eyre::ensure!(
+                    command.arg(name).status()?.success(),
+                    "Could not uninstall {name}"
+                );
+            }
+        }
+        for name in npm_packages {
             eyre::ensure!(
-                command.arg(name).status()?.success(),
-                "Could not uninstall {name}"
+                Command::new("npm")
+                    .args(["uninstall", "-g", &name])
+                    .status()?
+                    .success(),
+                "Could not uninstall global npm {name}"
             );
         }
-    }
-    for name in npm_packages {
-        eyre::ensure!(
-            Command::new("npm")
-                .args(["uninstall", "-g", &name])
-                .status()?
-                .success(),
-            "Could not uninstall global npm {name}"
-        );
     }
     for project in &catalog.projects {
         if projects::is_repo(&project.path).unwrap_or(false) {
@@ -408,7 +443,7 @@ fn uninstall(dry_run: bool, yes: bool) -> eyre::Result<()> {
         remove_safe(&path)?;
     }
     let binary = Path::new(ops::BIN_PATH);
-    if !ops::HOMEBREW && binary.exists() {
+    if !cfg!(windows) && !ops::HOMEBREW && binary.exists() {
         eyre::ensure!(
             std::fs::symlink_metadata(binary)?.is_file()
                 && !std::fs::symlink_metadata(binary)?.file_type().is_symlink(),
@@ -441,7 +476,7 @@ fn update(dry_run: bool, yes: bool, migrate_legacy: bool) -> eyre::Result<()> {
         dry_run || !reviewed.migration_needed() || migrate_legacy,
         "Legacy packages need review: run update --dry-run, then update --yes --migrate-legacy"
     );
-    let staged = if dry_run || ops::HOMEBREW {
+    let staged = if dry_run || ops::HOMEBREW || cfg!(windows) {
         None
     } else {
         Some(ops::stage_latest_binary()?.0)

@@ -12,6 +12,22 @@ const CONFIG: &str = ".opencode/opencode.json";
 
 pub fn config(url: &str) -> Value {
     let token = "{file:./token}";
+    #[allow(unused_mut)]
+    let mut mcp = vec!["npx".to_owned()];
+    #[cfg(windows)]
+    if let Ok((node, npx)) = ops::npm_script("npx") {
+        mcp = vec![node.display().to_string(), npx.display().to_string()];
+    }
+    mcp.extend(
+        [
+            "-y",
+            "--registry=https://registry.npmjs.org",
+            "palantir-mcp",
+            "--foundry-api-url",
+            url,
+        ]
+        .map(str::to_owned),
+    );
     json!({
         "$schema": "https://opencode.ai/config.json",
         "providers": {
@@ -30,7 +46,7 @@ pub fn config(url: &str) -> Value {
         },
         "mcp": {"servers": {"palantir": {
             "type": "local",
-            "command": ["npx", "-y", "--registry=https://registry.npmjs.org", "palantir-mcp", "--foundry-api-url", url],
+            "command": mcp,
             "environment": {"FOUNDRY_TOKEN": token}
         }}}
     })
@@ -169,8 +185,7 @@ pub fn credentials(project: &Path) -> eyre::Result<(String, String)> {
         let reference = doc["providers"]["palantir-openai"]["settings"]["apiKey"]
             .as_str()
             .ok_or_else(|| eyre::eyre!("Missing token reference in {}", config_path.display()))?;
-        let user_home = std::env::var_os("HOME").ok_or_else(|| eyre::eyre!("HOME is not set"))?;
-        let token_path = token_path(reference, Path::new(&user_home), directory)?;
+        let token_path = token_path(reference, &ops::user_home()?, directory)?;
         eyre::ensure!(
             metadata(&token_path)?.is_some_and(|m| m.is_file()),
             "Missing private stack token at {}",
@@ -183,9 +198,8 @@ pub fn credentials(project: &Path) -> eyre::Result<(String, String)> {
         );
         return Ok((base.to_owned(), key));
     }
-    if let Some(home) = std::env::var_os("HOME")
-        && let Some(global) =
-            ops::global_credentials(&PathBuf::from(home).join(".config/opencode"))?
+    if let Ok(home) = ops::user_home()
+        && let Some(global) = ops::global_credentials(&ops::global_config(&home))?
     {
         return Ok(global);
     }
@@ -198,9 +212,11 @@ mod tests {
     #[test]
     fn generated_config_keeps_public_mcp_registry() {
         let doc = config("https://example.com");
-        assert_eq!(
-            doc["mcp"]["servers"]["palantir"]["command"][2],
-            "--registry=https://registry.npmjs.org"
+        assert!(
+            doc["mcp"]["servers"]["palantir"]["command"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("--registry=https://registry.npmjs.org"))
         );
         assert_eq!(
             doc["mcp"]["servers"]["palantir"]["environment"]["FOUNDRY_TOKEN"],

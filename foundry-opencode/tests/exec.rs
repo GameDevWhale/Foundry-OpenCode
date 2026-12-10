@@ -11,12 +11,7 @@ fn npm_child_uses_the_nearest_private_token_and_never_inherited_value() {
     )
     .unwrap();
     let token = root.join(".opencode/token");
-    fs::write(&token, "private").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    foundry_opencode::ops::write_private_token(&token, "private").unwrap();
     let binary = env!("CARGO_BIN_EXE_foundry-opencode");
     assert!(
         Command::new(binary)
@@ -26,9 +21,9 @@ fn npm_child_uses_the_nearest_private_token_and_never_inherited_value() {
                 "exec",
                 "--foundry-token",
                 "--",
-                "sh",
-                "-c",
-                "test \"$FOUNDRY_TOKEN\" = private"
+                "node",
+                "-e",
+                "process.exit(process.env.FOUNDRY_TOKEN === 'private' ? 0 : 1)"
             ])
             .status()
             .unwrap()
@@ -38,7 +33,14 @@ fn npm_child_uses_the_nearest_private_token_and_never_inherited_value() {
     let output = Command::new(binary)
         .current_dir(root.join("nested"))
         .env("FOUNDRY_TOKEN", "stale")
-        .args(["exec", "--foundry-token", "--", "sh", "-c", "touch marker"])
+        .args([
+            "exec",
+            "--foundry-token",
+            "--",
+            "node",
+            "-e",
+            "require('node:fs').writeFileSync('marker', '')",
+        ])
         .output()
         .unwrap();
     assert!(!output.status.success());

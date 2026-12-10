@@ -4,6 +4,8 @@ pub mod ops;
 pub mod projects;
 pub mod rag;
 pub mod stack;
+#[cfg(windows)]
+mod windows_token;
 pub mod worktrees;
 
 use std::path::{Path, PathBuf};

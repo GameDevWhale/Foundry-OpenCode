@@ -8,6 +8,27 @@ OpenCode configuration for Palantir. Requires OpenCode v2; The configuration use
 The GUI installer backs up and replaces `~/.config/opencode` and managed config files in each selected folder. It does not delete unrelated `.opencode` files or folder contents. OpenChamber is optional; existing sessions are preserved.
 
 ## Installation
+
+### Windows (x64)
+
+Install the prerequisites from PowerShell:
+
+```powershell
+winget install --id Anomaly.OpenCode --exact
+winget install --id Git.Git --exact
+winget install --id OpenJS.NodeJS.LTS --exact
+```
+
+Open a new PowerShell window and run `opencode --version`. The version must start with `2.`. If WinGet already manages an older version, run `winget upgrade --id Anomaly.OpenCode --exact` and check again. The wizard uses the OpenCode executable on your `PATH`.
+
+Download `foundry-opencode-gui-x86_64-pc-windows-msvc.zip` from a release that includes Windows, or get the Windows package from a successful **Installer CI and release** run in GitHub Actions. Release ZIPs are unsigned. Use `Get-FileHash <zip-path> -Algorithm SHA256` to compare a release ZIP against `SHA256SUMS` before opening it.
+
+Extract the ZIP to a local folder and run `foundry-opencode-gui.exe` with `foundry-opencode.exe` beside it. Choose your Foundry stacks, folders, and optional per-folder RAG in the wizard. The optional OpenChamber checkbox installs OpenChamber Web through npm. Run `openchamber` from a new terminal after installation.
+
+On Windows, the installer uses `%USERPROFILE%\.config\opencode` or the OpenCode directory under `XDG_CONFIG_HOME` when set. Use an NTFS volume for selected folders so the installer can restrict token files and their backups to your Windows account. Existing configs are backed up before replacement.
+
+Run the CLI from PowerShell as `.\foundry-opencode.exe` in the extracted folder, or add that folder to your user `PATH` to use it from anywhere and to enable the optional Git alias. Replace the extracted files together when updating the installer itself. Use `foundry-opencode update --yes` to reapply saved setup. Windows worktrees use Developer Mode for shared symlinks and build their own initial RAG index. The Windows uninstall command removes configuration and OpenCode data. Use WinGet or npm to remove the separate applications and delete the extracted installer folder when you no longer need it.
+
 ### Homebrew (macOS)
 
 ```sh
@@ -27,7 +48,7 @@ Download the matching [GUI macOS release](https://github.com/DemiLovato69/Foundr
 
 The GUI accepts any existing folder, including one outside a Git repository. It collects Foundry stacks, optional OpenChamber, folder assignments, and per-folder RAG choices. Only the standalone installer requests administrator authorization to replace its CLI. Homebrew and project setup run as your ordinary account.
 
-The installer verifies that the standard Homebrew `opencode` formula targets V2. The GUI reviews any recognized legacy V1 or `opencode-v2` packages before migrating them as the ordinary user. CLI users must first run `update --dry-run`, then explicitly pass `--migrate-legacy` with `update --yes` if removal is needed. Unrecognized executables are left untouched.
+On macOS, the installer verifies that the standard Homebrew `opencode` formula targets V2. The GUI reviews any recognized legacy V1 or `opencode-v2` packages before migrating them as the ordinary user. CLI users must first run `update --dry-run`, then explicitly pass `--migrate-legacy` with `update --yes` if removal is needed. Unrecognized executables are left untouched.
 
 Use the mouse or keyboard in the GUI to assign a stack and optionally RAG to each folder. Those choices are saved for updates. Privilege is used only for the final CLI replacement.
 
@@ -53,7 +74,7 @@ The GUI reopens saved stacks and folder assignments. A selected folder config is
 
 To keep all saved stacks, folder assignments and RAG choices, check **Accept loaded defaults and update** in the GUI or run `foundry-opencode update -y`. `update -y --dry-run` previews without writing. Missing or invalid saved settings stop the CLI instead of silently changing the selection.
 
-Standalone GUI releases bundle a matching CLI; standalone CLI updates download and verify the latest CLI release. Both standalone paths replace the CLI only after project setup completes. All paths update global configs from `main`.
+Standalone GUI releases bundle a matching CLI. On macOS, standalone CLI updates download and verify the latest CLI release. The macOS standalone paths replace the CLI after project setup completes. All paths update global configs from upstream `main`.
 
 Palantir MCP runs `npx` with a command-local `--registry=https://registry.npmjs.org` so project `.npmrc` files can continue to use their Foundry registry. Install/update generate this launcher in the per-project configs and optional global fallback. After deployment, use `/mcps` to reconnect `palantir` and verify a tool call from the affected repo.
 
@@ -96,7 +117,7 @@ New RAG setups also skip `.nx`, `.palantir`, `osdk-output` and `generated-import
 
 Preview operations without writing files or opening a browser: `foundry-opencode init --dry-run`, `foundry-opencode update --dry-run`, `foundry-opencode uninstall --dry-run`, or `foundry-opencode --dry-run install`.
 
-Releases are created automatically from successful merges to `main` (including changes to these configs); each release contains macOS Apple Silicon binaries and checksums.
+Releases are created automatically from successful merges to `main`. They contain macOS Apple Silicon and Windows x64 binaries with checksums.
 
 
 ## Configuration layout
