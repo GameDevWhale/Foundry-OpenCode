@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { readFileSync, existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 process.env.LANCEDB_LOG ??= "warn,lance::index::vector::builder=error";
 process.env.OPENCODE_RAG_DISABLE_ANN ??= "1";
@@ -9,8 +9,8 @@ let token;
 const config = join(process.cwd(), ".opencode/opencode.json");
 if (existsSync(config)) {
   const reference = JSON.parse(readFileSync(config, "utf8"))?.providers?.["palantir-openai"]?.settings?.apiKey;
-  const file = /^\{file:(\/[^}]+)\}$/.exec(reference)?.[1];
-  if (file) token = readFileSync(file, "utf8");
+  const file = /^\{file:([^}]+)\}$/.exec(reference)?.[1];
+  if (file && isAbsolute(file)) token = readFileSync(file, "utf8");
 }
 if (!token) {
   for (let dir = process.cwd(); ; dir = dirname(dir)) {
